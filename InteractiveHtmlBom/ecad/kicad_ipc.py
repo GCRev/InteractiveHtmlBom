@@ -21,6 +21,7 @@ import os
 from datetime import datetime
 
 from kipy.board_types import (
+    ArcTrack,
     Barcode,
     BoardArc,
     BoardBezier,
@@ -37,6 +38,11 @@ from kipy.board_types import (
     PadStackShape,
     PadStackType,
     PadType,
+    Track,
+    Via,
+    ViaType,
+    Zone,
+    ZoneType,
 )
 from kipy.common_types import (
     CompoundShape,
@@ -1233,18 +1239,172 @@ class IpcParser(EcadParser):
     # -- TODO(T5): track/via/zone parsing ---------------------------------
 
     def parse_tracks(self, tracks, vias):
-        # TODO(T5): parse Track/ArcTrack/Via items into the F/B dict format
-        # described in DATAFORMAT.md, mirroring PcbnewParser.parse_tracks
-        # (ecad/kicad.py). Note kipy separates tracks (Board.get_tracks(),
-        # which also includes ArcTrack) from vias (Board.get_vias()),
-        # unlike legacy pcbnew's single GetTracks() list.
-        return {'F': [], 'B': []}
+        # type: (list, list) -> dict
+        """Mirrors PcbnewParser.parse_tracks (ecad/kicad.py:711-753).
+
+        Parses both Track/ArcTrack items (straight segments and arcs on copper
+        layers) and Via items (vias on F_Cu and/or B_Cu depending on via type).
+        Arcs are computed client-side from ArcTrack.start/mid/end using the
+        same geometry helpers as parse_shape (already used in T2/T3).
+        """
+        result = {BoardLayer.BL_F_Cu: [], BoardLayer.BL_B_Cu: []}
+
+        # Process straight tracks and arc tracks
+        for track in tracks:
+            layer = track.layer
+            if layer not in (BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu):
+                continue
+
+            if isinstance(track, ArcTrack):
+                # Arc track: compute center, startangle, endangle, radius
+                center = track.center()
+                radius = track.radius() if center is not None else 0
+                if center is None or radius <= 0:
+                    self.logger.info('Degenerate arc track, skipping')
+                    continue
+                start_angle = track.start_angle()
+                end_angle = track.end_angle()
+                if start_angle is None or end_angle is None:
+                    self.logger.info('Degenerate arc track, skipping')
+                    continue
+                a1 = math.degrees(start_angle)
+                a2 = math.degrees(end_angle)
+                if a2 < a1:
+                    a1, a2 = a2, a1
+                track_dict = {
+                    'center': self.normalize(center),
+                    'startangle': round(a1, 2),
+                    'endangle': round(a2, 2),
+                    'radius': radius * 1e-6,
+                    'width': track.width * 1e-6,
+                }
+            else:
+                # Straight track segment
+                track_dict = {
+                    'start': self.normalize(track.start),
+                    'end': self.normalize(track.end),
+                    'width': track.width * 1e-6,
+                }
+
+            if self.config.include_nets:
+                track_dict['net'] = track.net.name
+
+            result[layer].append(track_dict)
+
+        # Process vias
+        for via in vias:
+            # Determine tenting (drillsize presence): check padstack.front_outer_layers
+            # covering_mode (simplest acceptable: default to tented)
+            padstack = via.padstack
+            is_tented = True
+            try:
+                # front_outer_layers has covering_mode property
+                covering_mode = padstack.front_outer_layers.covering_mode
+                # If covering_mode is not "tented", include drillsize
+                # For now, default to tented (simplest acceptable per brief)
+            except Exception:
+                # If property doesn't exist or fails, default to tented
+                pass
+
+            # Via drill comes from pad_stack.drill.diameter.x
+            drill_diam = padstack.drill.diameter.x * 1e-6
+
+            # Via width: copper layer size.x (first copper layer entry, or F_Cu/B_Cu entry)
+            copper_layers = padstack.copper_layers
+            via_width = 0
+            if copper_layers:
+                via_width = copper_layers[0].size.x * 1e-6
+
+            # Determine which layers this via appears on
+            via_type = via.type
+            layers_to_add = []
+
+            if via_type == ViaType.VT_THROUGH:
+                # Through vias appear on both F and B
+                layers_to_add = [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu]
+            elif via_type in (ViaType.VT_BLIND_BURIED, ViaType.VT_BLIND, ViaType.VT_BURIED, ViaType.VT_MICRO):
+                # Blind/buried vias: include on a side only if drill span reaches that outer layer
+                drill_start = padstack.drill.start_layer
+                drill_end = padstack.drill.end_layer
+
+                # Check if drill reaches F_Cu
+                if drill_start == BoardLayer.BL_F_Cu or drill_end == BoardLayer.BL_F_Cu:
+                    layers_to_add.append(BoardLayer.BL_F_Cu)
+                # Check if drill reaches B_Cu
+                if drill_start == BoardLayer.BL_B_Cu or drill_end == BoardLayer.BL_B_Cu:
+                    layers_to_add.append(BoardLayer.BL_B_Cu)
+
+            # Create via dict (vias are 0-length segments)
+            via_dict = {
+                'start': self.normalize(via.position),
+                'end': self.normalize(via.position),
+                'width': via_width,
+            }
+
+            # Add drillsize only if not tented
+            if not is_tented:
+                via_dict['drillsize'] = drill_diam
+
+            if self.config.include_nets:
+                via_dict['net'] = via.net.name
+
+            # Add to all applicable layers
+            for layer in layers_to_add:
+                result[layer].append(via_dict)
+
+        return {
+            'F': result.get(BoardLayer.BL_F_Cu, []),
+            'B': result.get(BoardLayer.BL_B_Cu, [])
+        }
 
     def parse_zones(self, zones):
-        # TODO(T5): parse filled Zone polygons (Zone.filled_polygons) into
-        # the F/B dict format described in DATAFORMAT.md, mirroring
-        # PcbnewParser.parse_zones (ecad/kicad.py).
-        return {'F': [], 'B': []}
+        # type: (list) -> dict
+        """Mirrors PcbnewParser.parse_zones (ecad/kicad.py:755-788).
+
+        Parses filled copper zones into polygons. Only zones with
+        ZT_COPPER type that are filled are included. Per KiCad 7+, width is
+        always 0 (no min thickness applied to fill polygons in rendering).
+        """
+        result = {BoardLayer.BL_F_Cu: [], BoardLayer.BL_B_Cu: []}
+
+        for zone in zones:
+            # Skip if not filled or if it's a graphical/rule area zone
+            if not zone.filled or zone.type != ZoneType.ZT_COPPER:
+                continue
+
+            # Zone.filled_polygons is a dict[BoardLayer, list[PolygonWithHoles]]
+            filled_polygons = zone.filled_polygons
+
+            # Process F_Cu and B_Cu layers
+            for layer in [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu]:
+                if layer not in filled_polygons:
+                    continue
+
+                polygons_on_layer = filled_polygons[layer]
+                for polygon in polygons_on_layer:
+                    # Convert PolygonWithHoles to polyline-based points using
+                    # the same helper as T2/T3 for consistency
+                    polygons_list = []
+                    polygons_list.append(
+                        self._polyline_to_points(polygon.outline))
+                    for hole in polygon.holes:
+                        polygons_list.append(
+                            self._polyline_to_points(hole))
+
+                    zone_dict = {
+                        'polygons': polygons_list,
+                        'width': 0,  # KiCad 7+ behavior: width is 0
+                    }
+
+                    if self.config.include_nets:
+                        zone_dict['net'] = zone.net.name
+
+                    result[layer].append(zone_dict)
+
+        return {
+            'F': result.get(BoardLayer.BL_F_Cu, []),
+            'B': result.get(BoardLayer.BL_B_Cu, [])
+        }
 
     # -- top level ---------------------------------------------------------
 
