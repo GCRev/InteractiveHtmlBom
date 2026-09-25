@@ -106,7 +106,7 @@ def check(root: Path) -> dict:
 
 def package_name(metadata: dict, version: str | None = None) -> str:
     """Generate the package zip filename"""
-    return f"{metadata['identifier']}-{version or metadata['versions'][0]['version']}-ipc-pcm.zip"
+    return f"{metadata['identifier']}-{version or metadata['versions'][0]['version']}-pcm.zip"
 
 
 def build(root: Path, out_dir: Path, version: str | None = None) -> Path:
