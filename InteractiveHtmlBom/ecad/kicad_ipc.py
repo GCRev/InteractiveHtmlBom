@@ -32,7 +32,11 @@ from kipy.board_types import (
     BoardText,
     BoardTextBox,
     Dimension,
+    DrillShape,
     Field,
+    PadStackShape,
+    PadStackType,
+    PadType,
 )
 from kipy.common_types import (
     CompoundShape,
@@ -40,6 +44,8 @@ from kipy.common_types import (
     Segment,
     TextBox,
 )
+from kipy.geometry import PolygonWithHoles
+from kipy.proto.board import board_commands_pb2
 from kipy.proto.common.commands import base_commands_pb2
 
 from .common import BoundingBox, Component, EcadParser, ExtraFieldData
@@ -64,6 +70,15 @@ class IpcParser(EcadParser):
         # keyed by id(item) for the exact BoardText/BoardTextBox/Field/Dimension
         # wrapper instances stored in the drawings list it returns (T3).
         self._text_shape_cache = {}
+        # Populated once per parse_footprints() call (T4): pad.id.value ->
+        # {BoardLayer: bool} from one batched CheckPadstackPresenceOnLayers
+        # call, and (pad.id.value, BoardLayer) -> PolygonWithHoles from one
+        # batched GetPadShapeAsPolygon call per layer. Also a scratch list
+        # of (x_nm, y_nm) board-frame points used to compute each
+        # footprint's local bbox as its pads/shapes are parsed.
+        self._pad_presence_cache = {}
+        self._pad_polygon_cache = {}
+        self._current_bbox_points = []
 
     # -- variant helpers ---------------------------------------------------
 
@@ -686,15 +701,505 @@ class IpcParser(EcadParser):
 
         return drawings
 
-    # -- TODO(T4): footprint/pad parsing ---------------------------------
+    # -- footprint/pad parsing (T4) ---------------------------------------
+
+    # Trapezoid and chamfered-rect are reported as "custom" (with an actual
+    # KiCad-tessellated polygon fetched via GetPadShapeAsPolygon), rather
+    # than reimplementing pcbnew's local trapezoid-corner/chamfer-ratio math
+    # client side -- ruling: "to keep it simple". Rendering is identical
+    # either way (render.js draws any "custom" pad from its polygon
+    # points); the only difference from legacy is the pad dict's "shape"
+    # tag and the absence of "chamfpos"/"chamfratio" for chamfered pads.
+    _PAD_SHAPE_LOOKUP = {
+        PadStackShape.PSS_RECTANGLE: 'rect',
+        PadStackShape.PSS_OVAL: 'oval',
+        PadStackShape.PSS_CIRCLE: 'circle',
+        PadStackShape.PSS_ROUNDRECT: 'roundrect',
+        PadStackShape.PSS_TRAPEZOID: 'custom',
+        PadStackShape.PSS_CHAMFEREDRECT: 'custom',
+        PadStackShape.PSS_CUSTOM: 'custom',
+    }
+    _CUSTOM_POLYGON_SHAPES = (
+        PadStackShape.PSS_CUSTOM,
+        PadStackShape.PSS_TRAPEZOID,
+        PadStackShape.PSS_CHAMFEREDRECT,
+    )
+    _DRILL_SHAPE_LOOKUP = {
+        DrillShape.DS_CIRCLE: 'circle',
+        DrillShape.DS_OBLONG: 'oblong',
+    }
+
+    @staticmethod
+    def _pad_is_through_hole(pad):
+        # type: (...) -> bool
+        """Mirrors PcbnewParser._pad_is_through_hole (kicad.py:489-498)."""
+        return pad.pad_type in (PadType.PT_PTH, PadType.PT_NPTH)
+
+    @staticmethod
+    def _rotate_xy(x, y, angle_degrees):
+        # type: (float, float, float) -> tuple
+        """Rotates (x, y) about the origin by angle_degrees, using the same
+        clockwise-positive, Y-down convention as
+        kipy.geometry.Vector2.rotate() (relative-coordinate form:
+        pt' = center + Rotate(pt - center, angle)); verified numerically
+        against a real Vector2.rotate() call in the T4 smoke test.
+
+        Used both "forward" (place a local, unrotated point at an item's
+        own rotation -- pass +angle_degrees) and "inverse" (bring an
+        absolute/board-frame point back into an item's local, unrotated
+        frame -- pass -angle_degrees)."""
+        if not angle_degrees:
+            return x, y
+        theta = math.radians(angle_degrees)
+        sin_a = math.sin(theta)
+        cos_a = math.cos(theta)
+        return y * sin_a + x * cos_a, y * cos_a - x * sin_a
+
+    def _get_padstack_layer(self, padstack, layer):
+        # type: (...) -> object | None
+        """Picks the PadStackLayer entry describing a pad's shape/size/etc.
+        on `layer`. PST_NORMAL padstacks share one entry for every copper
+        layer (ruling: "for PST_NORMAL use the single copper layer entry");
+        front/inner/back and custom stacks have one entry per copper layer,
+        so pick the one for the requested outer layer, falling back to the
+        first available entry if that specific layer has none."""
+        if padstack.type == PadStackType.PST_NORMAL:
+            layers = padstack.copper_layers
+            return layers[0] if layers else None
+        entry = padstack.copper_layer(layer)
+        if entry is not None:
+            return entry
+        layers = padstack.copper_layers
+        return layers[0] if layers else None
+
+    def _pad_entries(self, pad):
+        # type: (...) -> list
+        """Determines the output pad-dict entries for `pad`: a list of
+        (layer_letters, kicad_layer, ps_layer) tuples. Replaces legacy's
+        FlashLayer()/custom_padstack special-casing (kicad.py:500-536)
+        entirely with the batched CheckPadstackPresenceOnLayers result
+        (self._pad_presence_cache, populated once per parse_footprints()
+        call), per the ruling:
+          - PST_NORMAL padstacks share one geometry entry (from
+            copper_layers, canonically the F_Cu entry) covering whichever
+            of F/B are actually present -- one merged pad dict, "layers"
+            lists whatever is present (may be both, one, or -- for an
+            unflashed NPTH -- neither, provided the pad is still
+            through-hole).
+          - Front/inner/back or custom padstacks get one independent entry
+            per present outer layer, each with its own geometry -- mirrors
+            legacy's per-layer FlashLayer() branch, but driven by the
+            batched presence check instead of a live per-pad RPC.
+        Returns [] if the pad has no copper presence on either outer layer
+        and isn't through-hole (nothing to draw)."""
+        presence = self._pad_presence_cache.get(pad.id.value, {})
+        front = presence.get(BoardLayer.BL_F_Cu, False)
+        back = presence.get(BoardLayer.BL_B_Cu, False)
+        is_th = self._pad_is_through_hole(pad)
+        if not front and not back and not is_th:
+            return []
+
+        padstack = pad.padstack
+        if padstack.type == PadStackType.PST_NORMAL:
+            letters = (['F'] if front else []) + (['B'] if back else [])
+            ps_layer = self._get_padstack_layer(padstack, BoardLayer.BL_F_Cu)
+            return [(letters, BoardLayer.BL_F_Cu, ps_layer)]
+
+        entries = []
+        for layer, letter, present in (
+                (BoardLayer.BL_F_Cu, 'F', front),
+                (BoardLayer.BL_B_Cu, 'B', back)):
+            if present:
+                ps_layer = self._get_padstack_layer(padstack, layer)
+                entries.append(([letter], layer, ps_layer))
+        return entries
+
+    def _prefetch_pad_presence(self, pads):
+        # type: (list) -> dict
+        """One batched CheckPadstackPresenceOnLayers call for every pad on
+        the board (F_Cu + B_Cu), replacing per-pad FlashLayer() calls.
+        Returns {pad.id.value: {BoardLayer: bool}}. Falls back to static
+        padstack.layers membership (no flashing-awareness) if the RPC
+        itself fails, per the "log once and degrade, never raise" ruling."""
+        presence_by_id = {}
+        if not pads:
+            return presence_by_id
+        try:
+            raw = self.board.check_padstack_presence_on_layers(
+                pads, [BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu])
+        except Exception as e:
+            self.logger.info(
+                'CheckPadstackPresenceOnLayers failed (%s); falling back '
+                'to static padstack layer-set membership for pad F/B '
+                'presence', e)
+            for pad in pads:
+                layers = set(pad.padstack.layers)
+                presence_by_id[pad.id.value] = {
+                    BoardLayer.BL_F_Cu: BoardLayer.BL_F_Cu in layers,
+                    BoardLayer.BL_B_Cu: BoardLayer.BL_B_Cu in layers,
+                }
+            return presence_by_id
+
+        for pad, layers in raw.items():
+            presence_by_id[pad.id.value] = layers
+        return presence_by_id
+
+    def _fetch_pad_polygons(self, pads, layer):
+        # type: (list, ...) -> dict
+        """One batched GetPadShapeAsPolygon call for `pads` on `layer`.
+        Returns {pad.id.value: PolygonWithHoles}. Calls the raw command
+        directly rather than Board.get_pad_shapes_as_polygons(), since that
+        wrapper's list overload silently drops any pad with no result
+        instead of reporting which pad went missing (kipy/board.py: builds
+        the result via `[... for p in (...) if p is not None]`, discarding
+        which pad each None belonged to) -- the id-keyed dict built here
+        instead lets parse_pad_layer() tell "no polygon for this pad" apart
+        cleanly and degrade that one pad only, never misaligning pad<->
+        polygon pairs if some pads in the batch have no result."""
+        if not pads:
+            return {}
+        cmd = board_commands_pb2.GetPadShapeAsPolygon()
+        cmd.board.CopyFrom(self.board.document)
+        cmd.layer = layer
+        for pad in pads:
+            cmd.pads.append(pad.id)
+        try:
+            reply = self.board.client.send(
+                cmd, board_commands_pb2.PadShapeAsPolygonResponse)
+        except Exception as e:
+            self.logger.info(
+                'GetPadShapeAsPolygon failed for layer %s (%s); custom-'
+                'shaped pads on that layer will be skipped', layer, e)
+            return {}
+        return {
+            kiid.value: PolygonWithHoles(poly)
+            for kiid, poly in zip(reply.pads, reply.polygons)
+        }
+
+    def _polyline_nm_points(self, polyline):
+        # type: (...) -> list
+        """Raw-nanometer counterpart of _polyline_to_points (T2): same node
+        walk (including arc tessellation via _tessellate_arc_node), but
+        returns (x_nm, y_nm) tuples instead of scaled-and-normalized
+        [x_mm, y_mm] pairs, since pad polygon points need a rotation
+        transform applied (in nm, for precision) before they're scaled."""
+        points = []
+        for node in polyline:
+            if node.has_point:
+                p = node.point
+                points.append((p.x, p.y))
+            elif node.has_arc:
+                for (x, y) in self._tessellate_arc_node(node):
+                    points.append((x, y))
+        return points
+
+    def _polygon_to_pad_local_points(self, polygon, pos, angle_degrees):
+        # type: (...) -> list
+        """Converts a PolygonWithHoles in board-frame (absolute) nm
+        coordinates -- as returned by GetPadShapeAsPolygon -- into the
+        pad-relative, unrotated-frame point lists iBOM's pad dict expects
+        (matching what pcbnew's MergePrimitivesAsPolygon gave legacy at
+        kicad.py:574-583: local coordinates, no pad position or rotation
+        baked in, since render.js's drawPad() applies
+        ctx.translate(pad.pos) + ctx.rotate(-pad.angle) itself before
+        drawing pad.polygons/pad.path2d).
+
+        For every point: subtract the pad's absolute position, then rotate
+        by -angle_degrees about the origin -- undoing the placement
+        rotation GetPadShapeAsPolygon already baked into its board-frame
+        result. See _rotate_xy for the convention."""
+        polygons = []
+        for line in [polygon.outline] + list(polygon.holes):
+            points = []
+            for (x, y) in self._polyline_nm_points(line):
+                rx, ry = self._rotate_xy(x - pos.x, y - pos.y,
+                                         -angle_degrees)
+                points.append([rx * 1e-6, ry * 1e-6])
+            polygons.append(points)
+        return polygons
+
+    def _pad_simple_shape_bbox_points_nm(self, pos, angle_degrees, size,
+                                          offset):
+        # type: (...) -> list
+        """Board-frame (absolute) nm corner points of a rect/oval/
+        roundrect/circle pad's bounding box on one layer -- a conservative
+        sample (not exact for circles/rounded corners) used only for the
+        footprint bbox, never for rendering. The 4 corners of the pad's own
+        local size box (offset by the padstack layer's anchor offset) are
+        placed at the pad's own absolute position/rotation."""
+        hw, hh = size.x / 2.0, size.y / 2.0
+        ox, oy = offset.x, offset.y
+        points = []
+        for (lx, ly) in ((ox - hw, oy - hh), (ox + hw, oy - hh),
+                        (ox + hw, oy + hh), (ox - hw, oy + hh)):
+            rx, ry = self._rotate_xy(lx, ly, angle_degrees)
+            points.append((pos.x + rx, pos.y + ry))
+        return points
+
+    def _shape_bbox_points_nm(self, shape):
+        # type: (...) -> list
+        """Board-frame (absolute) nm sample points bounding a footprint
+        graphic shape (BoardSegment/Rectangle/Circle/Arc/Polygon/Bezier),
+        for the footprint bbox only -- conservative for curved shapes
+        (mirrors _add_shape_to_bbox's "bound arcs by their full circle"
+        trade-off from T2/T3), never used for rendering."""
+        if isinstance(shape, BoardSegment):
+            return [(shape.start.x, shape.start.y),
+                    (shape.end.x, shape.end.y)]
+        if isinstance(shape, BoardRectangle):
+            tl, br = shape.top_left, shape.bottom_right
+            return [(tl.x, tl.y), (br.x, tl.y), (br.x, br.y), (tl.x, br.y)]
+        if isinstance(shape, BoardCircle):
+            c = shape.center
+            r = shape.radius()
+            return [(c.x - r, c.y - r), (c.x + r, c.y - r),
+                    (c.x + r, c.y + r), (c.x - r, c.y + r)]
+        if isinstance(shape, BoardArc):
+            center = shape.center()
+            radius = shape.radius() if center is not None else 0
+            if center is None or radius <= 0:
+                return [(shape.start.x, shape.start.y),
+                        (shape.mid.x, shape.mid.y),
+                        (shape.end.x, shape.end.y)]
+            return [(center.x - radius, center.y - radius),
+                    (center.x + radius, center.y - radius),
+                    (center.x + radius, center.y + radius),
+                    (center.x - radius, center.y + radius)]
+        if isinstance(shape, BoardPolygon):
+            points = []
+            for poly in shape.polygons:
+                points.extend(self._polyline_nm_points(poly.outline))
+                for hole in poly.holes:
+                    points.extend(self._polyline_nm_points(hole))
+            return points
+        if isinstance(shape, BoardBezier):
+            return [(shape.start.x, shape.start.y),
+                    (shape.control1.x, shape.control1.y),
+                    (shape.control2.x, shape.control2.y),
+                    (shape.end.x, shape.end.y)]
+        return []
+
+    def _footprint_bbox(self, fp_pos, fp_angle, points):
+        # type: (...) -> dict
+        """Computes the footprint bbox dict exactly as kicad.py:655-661
+        (pos/relpos/size/angle), without any extra RPC: rotates every given
+        board-frame point by -fp_angle about fp_pos (bringing it into the
+        footprint's own local, zero-rotation frame -- equivalent to
+        legacy's "copy the footprint, zero its position and orientation,
+        ask pcbnew for its rect" trick, kicad.py:636-654) and takes
+        min/max."""
+        min_x = min_y = max_x = max_y = None
+        for (x, y) in points:
+            lx, ly = self._rotate_xy(x - fp_pos.x, y - fp_pos.y, -fp_angle)
+            lx *= 1e-6
+            ly *= 1e-6
+            if min_x is None:
+                min_x = max_x = lx
+                min_y = max_y = ly
+            else:
+                if lx < min_x:
+                    min_x = lx
+                if lx > max_x:
+                    max_x = lx
+                if ly < min_y:
+                    min_y = ly
+                if ly > max_y:
+                    max_y = ly
+        pos = self.normalize(fp_pos)
+        if min_x is None:
+            return {'pos': pos, 'relpos': [0, 0], 'size': [0, 0],
+                    'angle': fp_angle}
+        return {
+            'pos': pos,
+            'relpos': [min_x, min_y],
+            'size': [max_x - min_x, max_y - min_y],
+            'angle': fp_angle,
+        }
+
+    def parse_pad_layer(self, pad, layer):
+        # type: (...) -> dict | None
+        """Mirrors PcbnewParser.parse_pad_layer (kicad.py:538-627). Also
+        accumulates this pad-layer's bbox contribution into
+        self._current_bbox_points (reset per footprint by
+        parse_footprints) as a side effect, to avoid a second pass
+        recomputing ps_layer/polygon lookups just for the bbox."""
+        padstack = pad.padstack
+        ps_layer = self._get_padstack_layer(padstack, layer)
+        if ps_layer is None:
+            self.logger.info(
+                'Pad %s has no padstack layer entry for layer %s, '
+                'skipping', pad.number, layer)
+            return None
+
+        shape = self._PAD_SHAPE_LOOKUP.get(ps_layer.shape, '')
+        if shape == '':
+            self.logger.info('Unsupported pad shape %s, skipping.',
+                             ps_layer.shape)
+            return None
+
+        pos = pad.position
+        angle = padstack.angle.degrees
+        size_nm = ps_layer.size
+
+        pad_dict = {
+            'pos': self.normalize(pos),
+            'size': self.normalize(size_nm),
+            'angle': angle,
+            'shape': shape,
+        }
+
+        if shape == 'custom':
+            polygon = self._pad_polygon_cache.get((pad.id.value, layer))
+            if polygon is None:
+                self.logger.info(
+                    'No polygon geometry available from KiCad for custom-'
+                    'shaped pad %s on layer %s, skipping', pad.number,
+                    layer)
+                return None
+            pad_dict['polygons'] = self._polygon_to_pad_local_points(
+                polygon, pos, angle)
+            self._current_bbox_points.extend(
+                self._polyline_nm_points(polygon.outline))
+            for hole in polygon.holes:
+                self._current_bbox_points.extend(
+                    self._polyline_nm_points(hole))
+        else:
+            if shape == 'roundrect':
+                pad_dict['radius'] = (ps_layer.corner_rounding_ratio *
+                                      min(pad_dict['size']))
+            self._current_bbox_points.extend(
+                self._pad_simple_shape_bbox_points_nm(
+                    pos, angle, size_nm, ps_layer.offset))
+
+        if self._pad_is_through_hole(pad):
+            pad_dict['type'] = 'th'
+            drill = padstack.drill
+            pad_dict['drillshape'] = self._DRILL_SHAPE_LOOKUP.get(
+                drill.shape)
+            pad_dict['drillsize'] = self.normalize(drill.diameter)
+        else:
+            pad_dict['type'] = 'smd'
+
+        pad_dict['offset'] = self.normalize(ps_layer.offset)
+
+        if self.config.include_nets:
+            pad_dict['net'] = pad.net.name
+
+        return pad_dict
+
+    def parse_pad(self, pad):
+        # type: (...) -> list
+        """Mirrors PcbnewParser.parse_pad (kicad.py:500-536), but the
+        FlashLayer()/custom_padstack layer-membership logic is entirely
+        replaced by the batched presence check in _pad_entries()."""
+        pads = []
+        for (letters, layer, _ps_layer) in self._pad_entries(pad):
+            pad_dict = self.parse_pad_layer(pad, layer)
+            if pad_dict is None:
+                continue
+            pad_dict['layers'] = letters
+            pads.append(pad_dict)
+        return pads
 
     def parse_footprints(self):
-        # TODO(T4): parse pads (via Board.get_pad_shapes_as_polygons()) and
-        # copper-layer graphical items for each footprint into the dict
-        # format described in DATAFORMAT.md, mirroring
-        # PcbnewParser.parse_footprints (ecad/kicad.py). Use self.footprints
-        # (cached in __init__) rather than re-fetching.
-        return []
+        # type: () -> list
+        """Mirrors PcbnewParser.parse_footprints (kicad.py:629-709)."""
+        footprints = []
+
+        all_pads = []
+        for f in self.footprints:
+            all_pads.extend(f.definition.pads)
+
+        self._pad_presence_cache = self._prefetch_pad_presence(all_pads)
+
+        # One GetPadShapeAsPolygon call per layer covering every pad whose
+        # relevant padstack-layer entry is custom/trapezoid/chamfered-rect
+        # (all reported as "custom" -- see _PAD_SHAPE_LOOKUP), per the
+        # ruling ("batch it: one call per layer for all pads needing
+        # polygons"). Uses _pad_entries() -- the same planning logic
+        # parse_pad() itself uses -- which is purely local property access
+        # (no RPC), so there's no duplicated network cost from computing it
+        # here too.
+        polygon_pads_by_layer = {BoardLayer.BL_F_Cu: [],
+                                 BoardLayer.BL_B_Cu: []}
+        for pad in all_pads:
+            for (_letters, layer, ps_layer) in self._pad_entries(pad):
+                if (ps_layer is not None and
+                        ps_layer.shape in self._CUSTOM_POLYGON_SHAPES):
+                    polygon_pads_by_layer[layer].append(pad)
+
+        self._pad_polygon_cache = {}
+        for layer, pads_needing in polygon_pads_by_layer.items():
+            if not pads_needing:
+                continue
+            fetched = self._fetch_pad_polygons(pads_needing, layer)
+            for pad_id, polygon in fetched.items():
+                self._pad_polygon_cache[(pad_id, layer)] = polygon
+
+        for f in self.footprints:
+            ref = f.reference_field.text.value
+            fp_pos = f.position
+            fp_angle = f.orientation.degrees
+
+            self._current_bbox_points = []
+
+            # footprint pads
+            pads = []
+            for pad in f.definition.pads:
+                for pad_dict in self.parse_pad(pad):
+                    pads.append((pad.number, pad_dict))
+
+            if pads:
+                # Try to guess first pin name.
+                pads = sorted(pads, key=lambda el: el[0])
+                pin1_pads = [p for p in pads if p[0] in
+                            ['1', 'A', 'A1', 'P1', 'PAD1']]
+                if pin1_pads:
+                    pin1_pad_name = pin1_pads[0][0]
+                else:
+                    # No pads have common first pin name,
+                    # pick lexicographically smallest.
+                    pin1_pad_name = pads[0][0]
+                for pad_name, pad_dict in pads:
+                    if pad_name == pin1_pad_name:
+                        pad_dict['pin1'] = 1
+
+            pads = [p[1] for p in pads]
+
+            # graphical drawings (copper layers only) + bbox contribution
+            # (all layers, per the ruling: "footprint graphic points
+            # (excluding text)")
+            drawings = []
+            for shape in f.definition.shapes:
+                self._current_bbox_points.extend(
+                    self._shape_bbox_points_nm(shape))
+                if shape.layer not in (BoardLayer.BL_F_Cu,
+                                       BoardLayer.BL_B_Cu):
+                    continue
+                for drawing in self.parse_drawing(shape):
+                    drawings.append({
+                        'layer': ('F' if shape.layer == BoardLayer.BL_F_Cu
+                                 else 'B'),
+                        'drawing': drawing,
+                    })
+
+            bbox = self._footprint_bbox(fp_pos, fp_angle,
+                                        self._current_bbox_points)
+
+            # add footprint
+            footprints.append({
+                'ref': ref,
+                'bbox': bbox,
+                'pads': pads,
+                'drawings': drawings,
+                'layer': {
+                    BoardLayer.BL_F_Cu: 'F',
+                    BoardLayer.BL_B_Cu: 'B',
+                }.get(f.layer),
+            })
+
+        self._current_bbox_points = []
+        return footprints
 
     def footprint_to_component(self, footprint, extra_fields):
         # type: (...) -> Component
