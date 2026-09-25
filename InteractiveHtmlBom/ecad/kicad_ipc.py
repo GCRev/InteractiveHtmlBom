@@ -58,7 +58,8 @@ from kipy.proto.common.commands import base_commands_pb2
 
 from .common import BoundingBox, Component, EcadParser, ExtraFieldData
 from .kicad_extra import find_latest_schematic_data, parse_schematic_data
-from .kicad_ipc_wire import get_footprint_variants
+from .kicad_ipc_wire import (get_bezier_tracks, get_footprint_variants,
+                             get_item_centerlines)
 from .svgpath import create_path
 from ..core.fontparser import FontParser
 
@@ -1499,8 +1500,8 @@ class IpcParser(EcadParser):
 
     # -- TODO(T5): track/via/zone parsing ---------------------------------
 
-    def parse_tracks(self, tracks, vias):
-        # type: (list, list) -> dict
+    def parse_tracks(self, tracks, vias, beziers=None):
+        # type: (list, list, list) -> dict
         """Mirrors PcbnewParser.parse_tracks (ecad/kicad.py:711-753).
 
         Parses both Track/ArcTrack items (straight segments and arcs on copper
@@ -1544,6 +1545,25 @@ class IpcParser(EcadParser):
                 track_dict['net'] = track.net.name
 
             result[layer].append(track_dict)
+
+        # Bezier tracks: KiCad flattens them, emitted as straight segments
+        beziers = [b for b in (beziers or []) if b['layer'] in result]
+        centerlines = get_item_centerlines(
+            self.board, [b['id'] for b in beziers])
+        for bezier in beziers:
+            if bezier['id'] not in centerlines:
+                continue
+            width, lines = centerlines[bezier['id']]
+            for points in lines:
+                for start, end in zip(points, points[1:]):
+                    track_dict = {
+                        'start': [start[0] * 1e-6, start[1] * 1e-6],
+                        'end': [end[0] * 1e-6, end[1] * 1e-6],
+                        'width': width * 1e-6,
+                    }
+                    if self.config.include_nets:
+                        track_dict['net'] = bezier['net']
+                    result[bezier['layer']].append(track_dict)
 
         # Process vias
         for via in vias:
@@ -1748,7 +1768,8 @@ class IpcParser(EcadParser):
         if self.config.include_tracks:
             tracks = list(self.board.get_tracks())
             vias = list(self.board.get_vias())
-            pcbdata['tracks'] = self.parse_tracks(tracks, vias)
+            beziers = get_bezier_tracks(self.board)
+            pcbdata['tracks'] = self.parse_tracks(tracks, vias, beziers)
             zones = list(self.board.get_zones())
             pcbdata['zones'] = self.parse_zones(zones)
 

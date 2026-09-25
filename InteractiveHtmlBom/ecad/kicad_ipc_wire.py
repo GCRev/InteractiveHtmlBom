@@ -304,3 +304,103 @@ def get_footprint_variants(footprint):
         return result
     except Exception:
         return {}
+
+
+# ---------------------------------------------------------------------------
+# Bezier tracks and item centerlines (KiCad builds with PCB_BEZIER_TRACK)
+# ---------------------------------------------------------------------------
+
+_KOT_PCB_BEZIER_TRACK = 59
+_BEZIER_TRACK_TYPE_URL = 'type.googleapis.com/kiapi.board.types.BezierTrack'
+_GET_ITEM_CENTERLINES_TYPE_URL = \
+    'type.googleapis.com/kiapi.board.commands.GetItemCenterlines'
+
+
+def _get_int64(fields, field_number, default=0):
+    values = fields.get(field_number)
+    if not values or not isinstance(values[-1], int):
+        return default
+    value = values[-1]
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _get_submessage(fields, field_number):
+    values = fields.get(field_number)
+    if not values or not isinstance(values[-1], bytes):
+        return {}
+    return _parse_fields(values[-1])
+
+
+def get_bezier_tracks(board):
+    """Returns ``[{'id': str, 'layer': int, 'net': str}]`` for every bezier
+    track on ``board``. BezierTrack (KOT 59) is newer than kicad-python's
+    wheel, so the Any payloads are decoded by hand (id=1, layer=8, net=9).
+    Returns ``[]`` on KiCad builds that don't know the type, or on any error.
+    """
+    try:
+        from kipy.proto.common.commands.editor_commands_pb2 import (
+            GetItems, GetItemsResponse)
+
+        command = GetItems()
+        command.header.document.CopyFrom(board.document)
+        command.types.append(_KOT_PCB_BEZIER_TRACK)
+        response = board.client.send(command, GetItemsResponse)
+
+        result = []
+        for item in response.items:
+            if item.type_url != _BEZIER_TRACK_TYPE_URL:
+                continue
+            fields = _parse_fields(item.value)
+            result.append({
+                'id': _get_str(_get_submessage(fields, 1), 1, ''),
+                'layer': _get_int64(fields, 8, 0),
+                'net': _get_str(_get_submessage(fields, 9), 2, ''),
+            })
+        return result
+    except Exception:
+        return []
+
+
+def get_item_centerlines(board, item_ids):
+    """Returns ``{id: (width_nm, [[(x_nm, y_nm), ...], ...])}`` from
+    ``GetItemCenterlines``: KiCad flattens each item's centerline at the
+    board's max error, so the caller needs no knowledge of the curve type.
+    Closed lines get their first point repeated at the end. Items KiCad
+    omits (no centerline) are absent. Returns ``{}`` on any error.
+    """
+    if not item_ids:
+        return {}
+    try:
+        payload = _write_length_delimited(
+            1, board.document.SerializeToString())
+        for item_id in item_ids:
+            payload += _write_length_delimited(
+                2, _write_length_delimited(1, item_id.encode('utf-8')))
+
+        response_bytes = _send_raw(
+            board.client, _GET_ITEM_CENTERLINES_TYPE_URL, payload)
+
+        result = {}
+        for raw_entry in _parse_fields(response_bytes).get(1, []):
+            entry = _parse_fields(raw_entry)
+            item_id = _get_str(_get_submessage(entry, 1), 1, '')
+            width = _get_int64(_get_submessage(entry, 2), 1, 0)
+            lines = []
+            for raw_line in entry.get(3, []):
+                line = _parse_fields(raw_line)
+                points = []
+                for raw_node in line.get(1, []):
+                    node = _parse_fields(raw_node)
+                    if 1 not in node:
+                        continue
+                    point = _get_submessage(node, 1)
+                    points.append((_get_int64(point, 1), _get_int64(point, 2)))
+                if points and _get_bool(line, 2):
+                    points.append(points[0])
+                if len(points) >= 2:
+                    lines.append(points)
+            if item_id:
+                result[item_id] = (width, lines)
+        return result
+    except Exception:
+        return {}
