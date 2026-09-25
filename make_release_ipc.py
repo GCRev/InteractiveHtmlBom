@@ -24,6 +24,9 @@ REQUIRED_TREES = ("plugins",)
 SKIP_DIRS = {"__pycache__"}
 SKIP_SUFFIXES = {".pyc", ".pyo", ".ini"}
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
+# Dev-only files at the top of InteractiveHtmlBom/ that shouldn't ship in
+# the PCM package (final-review #22).
+DEV_CLUTTER_NAMES = {"Run.bat", "dialog_test.py", ".gitattributes"}
 
 
 class BuildError(Exception):
@@ -191,17 +194,29 @@ def main(argv: list[str] | None = None) -> int:
             pkg_root = Path(tmpdir)
 
             # Copy InteractiveHtmlBom/ to plugins/
+            src_root = root / "InteractiveHtmlBom"
+
             def _ignore(dir, names):
                 ignored = set()
                 for name in list(names):
                     if name == "__pycache__" or name.endswith((".ini", ".pyc", ".pyo")):
                         ignored.add(name)
+                    elif dir == str(src_root) and name in DEV_CLUTTER_NAMES:
+                        ignored.add(name)
                 return ignored
 
-            shutil.copytree(root / "InteractiveHtmlBom", pkg_root / "plugins", ignore=_ignore)
+            shutil.copytree(src_root, pkg_root / "plugins", ignore=_ignore)
 
             # Copy LICENSE
             shutil.copy2(root / "LICENSE", pkg_root / "LICENSE")
+
+            # Listing icon for the PCM repository/"Install from file" UI
+            # (final-review #22; the plan asked for it and it was missing).
+            icon_source = src_root / "icons" / "ibom-light-48.png"
+            if icon_source.is_file():
+                resources_dir = pkg_root / "resources"
+                resources_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(icon_source, resources_dir / "icon.png")
 
             # Load metadata template, update version, and save
             metadata_template = _load_json(root / "pcm" / "metadata_ipc.json")

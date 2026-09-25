@@ -51,6 +51,14 @@ if (not os.environ.get('INTERACTIVE_HTML_BOM_CLI_MODE', False) and
     sys.argv[0] != '-m'):
     try:
         import pcbnew
+    except ImportError:
+        pcbnew = None
+
+    # Only the pcbnew import itself is optional (no SWIG pcbnew on this
+    # KiCad/Python install) -- a genuine bug in .ecad.kicad or plugin
+    # registration should not be swallowed silently along with it
+    # (final-review #16).
+    if pcbnew is not None:
         from .ecad.kicad import InteractiveHtmlBomPlugin
 
         plugin = InteractiveHtmlBomPlugin()
@@ -62,5 +70,3 @@ if (not os.environ.get('INTERACTIVE_HTML_BOM_CLI_MODE', False) and
             t = threading.Thread(target=check_for_bom_button)
             t.daemon = True
             t.start()
-    except ImportError:
-        pass

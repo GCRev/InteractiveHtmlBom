@@ -18,6 +18,7 @@ from __future__ import absolute_import
 
 import math
 import os
+import re
 from datetime import datetime
 
 from kipy.board_types import (
@@ -48,6 +49,7 @@ from kipy.common_types import (
     CompoundShape,
     Polygon as TextPolygonShape,
     Segment,
+    Text,
     TextBox,
 )
 from kipy.geometry import PolygonWithHoles
@@ -60,6 +62,56 @@ from .kicad_ipc_wire import get_footprint_variants
 from .svgpath import create_path
 from ..core.fontparser import FontParser
 
+# Matches a KiCad text-variable token, e.g. "${REFERENCE}" -> group(1) is
+# "REFERENCE". KiCad text variables never nest braces.
+_TEXT_VAR_TOKEN_RE = re.compile(r'\$\{([^{}]*)\}')
+
+
+class _UnknownFootprintItem(object):
+    """Placeholder for a footprint child item kipy 0.8.0 has no type
+    mapping for -- e.g. PCB_POINT ("Points()") and PCB_TABLE, both emitted
+    by FOOTPRINT::SerializeDefinition (pcbnew/footprint.cpp:591-615) but
+    absent from the 0.8.0 wheel's kipy.util.proto._any_urls map, so
+    kipy.util.proto.unpack_any raises NotImplementedError for them.
+    Exposes `.proto` (the original google.protobuf.Any) so
+    Footprint._pack()/FootprintInstance.proto keep working when they walk
+    every item's `.proto` to re-serialize it. Every accessor this parser
+    (and kipy's own Footprint.pads/shapes/texts properties) uses filters
+    items by isinstance() against a concrete Wrapper subclass, so these
+    placeholders are silently invisible everywhere the parser looks."""
+
+    def __init__(self, any_message):
+        self.proto = any_message
+
+
+def _install_tolerant_unwrap():
+    """Monkeypatches kipy.board_types.unwrap so a footprint containing an
+    item kipy 0.8.0 can't unwrap degrades to a placeholder instead of
+    raising NotImplementedError out of Footprint.__init__ (which runs
+    inside Board.get_footprints()/get_items() whenever a FootprintInstance
+    is constructed) and aborting parsing for the entire board. Safe to call
+    more than once -- idempotent via the `_ibom_tolerant` marker.
+
+    This works because Footprint.__init__ looks up `unwrap` as a plain
+    module-global name at call time (it's defined in the same module), so
+    replacing the attribute on the module object is visible to existing
+    code without needing to patch every caller."""
+    import kipy.board_types as _kipy_board_types
+
+    if getattr(_kipy_board_types.unwrap, '_ibom_tolerant', False):
+        return
+
+    _original_unwrap = _kipy_board_types.unwrap
+
+    def _tolerant_unwrap(message):
+        try:
+            return _original_unwrap(message)
+        except NotImplementedError:
+            return _UnknownFootprintItem(message)
+
+    _tolerant_unwrap._ibom_tolerant = True
+    _kipy_board_types.unwrap = _tolerant_unwrap
+
 
 class IpcParser(EcadParser):
 
@@ -68,14 +120,32 @@ class IpcParser(EcadParser):
         self.board = board
         # Fetched once and cached so later parsing steps (T3/T4/T5) can
         # reuse these lists instead of round-tripping to KiCad per item.
+        # Must happen after _install_tolerant_unwrap(): a footprint
+        # carrying an item type kipy 0.8.0 doesn't know how to unwrap
+        # (PCB_POINT/PCB_TABLE -- see #9 in the final review) would
+        # otherwise raise out of Board.get_footprints() and fail the whole
+        # board.
         # type: list[kipy.board_types.FootprintInstance]
+        _install_tolerant_unwrap()
         self.footprints = list(board.get_footprints())
+        # Also cached once: parse_edges() and get_all_drawings() both used
+        # to call board.get_shapes() separately, costing an extra RPC for
+        # no reason (final-review #19).
+        self.shapes = list(board.get_shapes())
         self.font_parser = FontParser()
         self._variant_cache = {}
         # Populated once per parse by get_all_drawings() -> _prefetch_text_shapes(),
         # keyed by id(item) for the exact BoardText/BoardTextBox/Field/Dimension
         # wrapper instances stored in the drawings list it returns (T3).
         self._text_shape_cache = {}
+        # Populated once per parse by get_all_drawings(): id(item) ->
+        # owning FootprintInstance, for every footprint-owned drawing item
+        # (ref/val/datasheet/description fields, other fields, and free
+        # text/textboxes in the footprint definition). Used by
+        # _prefetch_text_shapes to resolve ${REFERENCE}-style per-footprint
+        # text variables and to fold "keep upright" rotation client-side,
+        # since the IPC server's GetTextAsShapes has no footprint context.
+        self._text_owner_footprint = {}
         # Populated once per parse_footprints() call (T4): pad.id.value ->
         # {BoardLayer: bool} from one batched CheckPadstackPresenceOnLayers
         # call, and (pad.id.value, BoardLayer) -> PolygonWithHoles from one
@@ -194,6 +264,37 @@ class IpcParser(EcadParser):
         if isinstance(angle, (int, float)):
             return angle
         return angle.degrees
+
+    @staticmethod
+    def _arc_angles(start, mid, end, center):
+        # type: (...) -> tuple
+        """Computes (startangle, endangle) in degrees, in the exact
+        convention legacy get_arc_angles (ecad/kicad.py:131-140) and
+        render.js expect: render.js always draws
+        ``ctx.arc(cx, cy, r, deg2rad(startangle), deg2rad(endangle))`` with
+        no anticlockwise flag, which walks the angle in the increasing
+        direction from startangle to endangle. kipy's
+        ``start_angle()``/``end_angle()`` (geometry.py:749-775) are each
+        independently normalized to [0, 2*pi) and don't encode which way
+        the arc actually sweeps -- swapping them when end < start (as a
+        naive port of the legacy code would) silently draws the arc's
+        360-degree complement whenever the arc crosses the +X axis. This
+        instead derives the sweep direction from where `mid` actually falls
+        relative to `start`/`end`, exactly like KiCad's own EDA_SHAPE does
+        it internally.
+        """
+        def ang(p):
+            return math.degrees(math.atan2(p.y - center.y, p.x - center.x))
+
+        a_s, a_m, a_e = ang(start), ang(mid), ang(end)
+        sweep = (a_e - a_s) % 360.0
+        if (a_m - a_s) % 360.0 <= sweep:
+            a1, a2 = a_s, a_s + sweep
+        else:
+            a1, a2 = a_e, a_e + (a_s - a_e) % 360.0
+        if a2 == a1:
+            a2 += 360.0
+        return round(a1, 2), round(a2, 2)
 
     @staticmethod
     def _tessellate_arc_node(node):
@@ -316,21 +417,14 @@ class IpcParser(EcadParser):
             if center is None or radius <= 0:
                 self.logger.info('Degenerate arc shape, skipping')
                 return None
-            start_angle = shape.start_angle()
-            end_angle = shape.end_angle()
-            if start_angle is None or end_angle is None:
-                self.logger.info('Degenerate arc shape, skipping')
-                return None
-            a1 = math.degrees(start_angle)
-            a2 = math.degrees(end_angle)
-            if a2 < a1:
-                a1, a2 = a2, a1
+            a1, a2 = self._arc_angles(shape.start, shape.mid, shape.end,
+                                      center)
             return {
                 'type': 'arc',
                 'start': self.normalize(center),
                 'radius': radius * 1e-6,
-                'startangle': round(a1, 2),
-                'endangle': round(a2, 2),
+                'startangle': a1,
+                'endangle': a2,
                 'width': stroke_width,
             }
 
@@ -400,7 +494,7 @@ class IpcParser(EcadParser):
         edges = []
         bbox = BoundingBox()
 
-        shapes = list(self.board.get_shapes())
+        shapes = list(self.shapes)
         for f in self.footprints:
             shapes.extend(f.definition.shapes)
 
@@ -447,14 +541,25 @@ class IpcParser(EcadParser):
         # type: (...) -> tuple
         """Returns (Text-or-TextBox value object, stroke width in nm) for a
         drawing item that has shape-renderable text, or (None, 0) for one
-        that doesn't."""
+        that doesn't.
+
+        BoardTextBox is intentionally excluded: for TextOrTextBox.textbox,
+        the server copies only the text and attributes into a dummy Text
+        and never sets a position (api_handler_common.cpp:397-402), so
+        GetTextAsShapes would draw the text at the board origin instead of
+        inside the box (final-review #8). Reproducing the box's real anchor
+        client-side needs the same maths as PCB_TEXTBOX::GetDrawPos
+        (margins, justification, rotation) with no live KiCad available to
+        verify it against, so per the review's "simpler alternative" this
+        skips text-box text entirely rather than risk drawing it in a
+        different wrong place; see parse_text's BoardTextBox branch."""
         if isinstance(item, Field):
             board_text = item.text
             return board_text.as_text(), board_text.attributes.stroke_width
         if isinstance(item, BoardText):
             return item.as_text(), item.attributes.stroke_width
         if isinstance(item, BoardTextBox):
-            return item.as_textbox(), item.attributes.stroke_width
+            return None, 0
         if isinstance(item, Dimension):
             return item.text, item.text.attributes.stroke_width
         return None, 0
@@ -490,6 +595,75 @@ class IpcParser(EcadParser):
             }
         return {'polygons': polygons}
 
+    @staticmethod
+    def _copy_text_value(value):
+        # type: (...) -> object
+        """Returns an independent copy of a Text/TextBox value object, so it
+        can be mutated (variable expansion, keep-upright angle folding)
+        without touching whatever item it was read from."""
+        if isinstance(value, TextBox):
+            return TextBox(proto=value.proto)
+        return Text(proto=value.proto)
+
+    @staticmethod
+    def _fold_keep_upright_angle(angle_degrees):
+        # type: (float) -> float
+        """Client-side equivalent of PCB_TEXT::GetDrawRotation's
+        keep-upright folding (pcbnew/pcb_text.cpp:220-239): keeps the angle
+        in ]-90, 90] degrees so upright text on a 180-degree-rotated
+        footprint doesn't render upside down. The IPC server's
+        GetTextAsShapes renders a plain EDA_TEXT with the raw stored angle
+        and has no knowledge of keep-upright (see final-review #7)."""
+        while angle_degrees > 90.0:
+            angle_degrees -= 180.0
+        while angle_degrees <= -90.0:
+            angle_degrees += 180.0
+        return angle_degrees
+
+    def _footprint_scoped_var_value(self, name, footprint):
+        # type: (str, ...) -> str | None
+        """Client-side equivalent of the footprint-scoped branches of
+        FOOTPRINT::ResolveTextVar (pcbnew/footprint.cpp:1479-1583) that the
+        IPC server's GetShownText/GetTextAsShapes can't resolve, since it
+        builds a bare EDA_TEXT with no footprint context
+        (common/api/api_handler_common.cpp:392-416). Returns None for any
+        token this doesn't recognize, so the caller can leave it untouched
+        for the board-level expand_text_variables() batch (or leave it
+        unexpanded, matching ExpandTextVars' own behaviour for unknown
+        tokens)."""
+        if name == 'REFERENCE':
+            return footprint.reference_field.text.value
+        if name == 'VALUE':
+            return footprint.value_field.text.value
+        if name == 'FOOTPRINT_NAME':
+            return footprint.definition.id.name
+        if name == 'FOOTPRINT_LIBRARY':
+            return footprint.definition.id.library
+        if name == 'LAYER':
+            return {
+                BoardLayer.BL_F_Cu: 'F.Cu',
+                BoardLayer.BL_B_Cu: 'B.Cu',
+            }.get(footprint.layer, '')
+        for item in footprint.definition.items:
+            if isinstance(item, Field) and item.name == name:
+                return item.text.value
+        return None
+
+    def _expand_footprint_vars(self, text_value, footprint):
+        # type: (str, ...) -> str
+        """Substitutes ${REFERENCE}/${VALUE}/${FOOTPRINT_NAME}/
+        ${FOOTPRINT_LIBRARY}/${LAYER}/${<field name>} tokens in `text_value`
+        using `footprint`'s own data. Any other token (${REVISION},
+        ${CURRENT_DATE}, project variables, ...) is left as-is so it can
+        still be resolved by the batched board.expand_text_variables()
+        call in _prefetch_text_shapes."""
+        def repl(match):
+            value = self._footprint_scoped_var_value(match.group(1),
+                                                      footprint)
+            return match.group(0) if value is None else value
+
+        return _TEXT_VAR_TOKEN_RE.sub(repl, text_value)
+
     def _prefetch_text_shapes(self, drawings):
         # type: (list) -> None
         """Populates self._text_shape_cache (keyed by id(item), for the
@@ -497,9 +671,24 @@ class IpcParser(EcadParser):
         GetTextAsShapes call covering every text-renderable item (board
         text/textboxes, visible footprint fields, dimension text) --
         instead of one RPC per item. Barcodes are not text objects and are
-        never included here (see parse_barcode)."""
-        keys = []
-        values = []
+        never included here (see parse_barcode).
+
+        Before batching, this also (final-review #6/#7):
+          - substitutes footprint-scoped text variables (${REFERENCE}, ...)
+            client-side for footprint-owned items (self._text_owner_footprint,
+            populated by get_all_drawings), since the server-side
+            GetTextAsShapes has no footprint context to resolve them with;
+          - folds "keep upright" rotation into ]-90, 90] degrees for
+            footprint-owned Field/BoardText items that have it set, since
+            the server renders the raw stored angle;
+          - sends every remaining string that still contains '${' (board
+            title-block/project variables, or a footprint-scoped token this
+            parser doesn't recognize) through one batched
+            board.expand_text_variables() call.
+        Each substitution is applied to a private copy of the item's
+        Text/TextBox value (_copy_text_value) so the original wrapper
+        objects are never mutated."""
+        entries = []  # type: list[list]  # [key, value] pairs, value mutable
         thickness_by_key = {}
         for _, item in drawings:
             if isinstance(item, Field) and not item.visible:
@@ -510,25 +699,69 @@ class IpcParser(EcadParser):
             text_value = value.value
             if not text_value:
                 continue
+
+            footprint = self._text_owner_footprint.get(id(item))
+            new_text = text_value
+            if '${' in text_value and footprint is not None:
+                new_text = self._expand_footprint_vars(text_value, footprint)
+
+            new_angle = None
+            if (footprint is not None and
+                    isinstance(item, (Field, BoardText)) and
+                    value.attributes.keep_upright):
+                folded = self._fold_keep_upright_angle(value.attributes.angle)
+                if folded != value.attributes.angle:
+                    new_angle = folded
+
+            if new_text != text_value or new_angle is not None:
+                value = self._copy_text_value(value)
+                value.value = new_text
+                if new_angle is not None:
+                    value.attributes.angle = new_angle
+
             key = id(item)
-            keys.append(key)
-            values.append(value)
+            entries.append([key, value])
             thickness_by_key[key] = stroke_width * 1e-6
 
-        if not values:
+        if not entries:
             return
+
+        # Batch-expand any strings still containing '${' (board title
+        # block / project variables -- the server resolves these via
+        # BOARD::ResolveTextVar, api_handler_board.cpp:1201-1231) in one
+        # RPC, same as the title-block expansion in parse().
+        expand_indices = [i for i, (_, v) in enumerate(entries)
+                          if '${' in v.value]
+        if expand_indices:
+            try:
+                texts = [entries[i][1].value for i in expand_indices]
+                expanded = self.board.expand_text_variables(texts)
+                for i, new_text in zip(expand_indices, expanded):
+                    key, value = entries[i]
+                    if new_text != value.value:
+                        value = self._copy_text_value(value)
+                        value.value = new_text
+                        entries[i][1] = value
+            except Exception as e:
+                self.logger.info(
+                    'Failed to expand board/project text variables: %s'
+                    % (e,))
+
+        keys = [key for key, _ in entries]
+        values = [value for _, value in entries]
 
         try:
             shapes = self._get_text_as_shapes(values)
         except Exception as e:
-            self.logger.warn('Failed to fetch text shapes from KiCad: %s', e)
+            self.logger.warn(
+                'Failed to fetch text shapes from KiCad: %s' % (e,))
             return
 
         if len(shapes) != len(keys):
             self.logger.warn(
                 'get_text_as_shapes returned %d results for %d requested '
-                'text items, results may be misaligned',
-                len(shapes), len(keys))
+                'text items, results may be misaligned'
+                % (len(shapes), len(keys)))
 
         for key, compound in zip(keys, shapes):
             self._text_shape_cache[key] = self._compound_shape_to_drawing(
@@ -551,8 +784,24 @@ class IpcParser(EcadParser):
             value = text.value
             knockout = bool(text.proto.knockout)
         elif isinstance(text, BoardTextBox):
-            value = text.value
-            knockout = bool(text.proto.knockout)
+            # final-review #8: for TextOrTextBox.textbox the server copies
+            # only the text and attributes into a dummy Text and never sets
+            # a position (api_handler_common.cpp:397-402), so
+            # GetTextAsShapes would draw this at the board origin instead
+            # of inside the box. Reproducing the box's real anchor needs
+            # PCB_TEXTBOX::GetDrawPos's margin/justification/rotation maths
+            # with no live KiCad available to verify it against, so -- per
+            # the review's own "simpler alternative" -- skip the text
+            # rather than draw it in a different wrong place.
+            # _text_value_and_thickness already excludes BoardTextBox from
+            # the GetTextAsShapes batch, so there is never a cache entry to
+            # fall through to here.
+            if text.value:
+                self.logger.info(
+                    'Text box %r skipped: no text-anchor equivalent of '
+                    'PCB_TEXTBOX::GetDrawPos available via the IPC API in '
+                    'kicad-python 0.8.0' % (text.value,))
+            return None
         else:
             self.logger.info('Unsupported text item %s, skipping',
                              type(text).__name__)
@@ -608,7 +857,7 @@ class IpcParser(EcadParser):
         Text/TextBox so it can't go through get_text_as_shapes either."""
         self.logger.warn(
             'Barcode item with text %r skipped: no polygon or shape '
-            'accessor for Barcode in kicad-python 0.8.0', d.text)
+            'accessor for Barcode in kicad-python 0.8.0' % (d.text,))
         return None
 
     def parse_drawing(self, d):
@@ -679,7 +928,7 @@ class IpcParser(EcadParser):
 
         drawings = []
 
-        for shape in self.board.get_shapes():
+        for shape in self.shapes:
             if not owned_by_footprint(shape):
                 drawings.append((type(shape).__name__, shape))
 
@@ -693,15 +942,19 @@ class IpcParser(EcadParser):
         for barcode in self.board.get_barcodes():
             drawings.append(('Barcode', barcode))
 
+        self._text_owner_footprint = {}
         for f in self.footprints:
-            drawings.append(('ref', f.reference_field))
-            drawings.append(('val', f.value_field))
-            drawings.append(('Field', f.datasheet_field))
-            drawings.append(('Field', f.description_field))
+            for kind, field in (('ref', f.reference_field),
+                               ('val', f.value_field),
+                               ('Field', f.datasheet_field),
+                               ('Field', f.description_field)):
+                drawings.append((kind, field))
+                self._text_owner_footprint[id(field)] = f
             for shape in f.definition.shapes:
                 drawings.append((type(shape).__name__, shape))
             for item in f.definition.texts:
                 drawings.append((type(item).__name__, item))
+                self._text_owner_footprint[id(item)] = f
 
         self._prefetch_text_shapes(drawings)
 
@@ -899,28 +1152,36 @@ class IpcParser(EcadParser):
                     points.append((x, y))
         return points
 
-    def _polygon_to_pad_local_points(self, polygon, pos, angle_degrees):
+    def _polygon_to_pad_local_points(self, polygon, pos, angle_degrees,
+                                     offset):
         # type: (...) -> list
         """Converts a PolygonWithHoles in board-frame (absolute) nm
         coordinates -- as returned by GetPadShapeAsPolygon -- into the
         pad-relative, unrotated-frame point lists iBOM's pad dict expects
         (matching what pcbnew's MergePrimitivesAsPolygon gave legacy at
-        kicad.py:574-583: local coordinates, no pad position or rotation
-        baked in, since render.js's drawPad() applies
-        ctx.translate(pad.pos) + ctx.rotate(-pad.angle) itself before
-        drawing pad.polygons/pad.path2d).
+        kicad.py:574-583: local coordinates, no pad position, rotation or
+        anchor offset baked in, since render.js's drawPad() applies
+        ctx.translate(pad.pos) + ctx.rotate(-pad.angle) +
+        ctx.translate(pad.offset) itself before drawing
+        pad.polygons/pad.path2d).
 
-        For every point: subtract the pad's absolute position, then rotate
-        by -angle_degrees about the origin -- undoing the placement
-        rotation GetPadShapeAsPolygon already baked into its board-frame
-        result. See _rotate_xy for the convention."""
+        For every point: subtract the pad's absolute position, rotate by
+        -angle_degrees about the origin (undoing the placement rotation
+        GetPadShapeAsPolygon already baked into its board-frame result),
+        then subtract the padstack layer's anchor offset -- GetPadShapeAsPolygon
+        returns the shape at ShapePos(), i.e. with that offset already
+        included (api_handler_board.cpp:1116-1120, pad.cpp:3043), so leaving
+        it in here would have render.js's ctx.translate(pad.offset) apply it
+        a second time (final-review #11). See _rotate_xy for the rotation
+        convention."""
         polygons = []
         for line in [polygon.outline] + list(polygon.holes):
             points = []
             for (x, y) in self._polyline_nm_points(line):
                 rx, ry = self._rotate_xy(x - pos.x, y - pos.y,
                                          -angle_degrees)
-                points.append([rx * 1e-6, ry * 1e-6])
+                points.append([(rx - offset.x) * 1e-6,
+                              (ry - offset.y) * 1e-6])
             polygons.append(points)
         return polygons
 
@@ -1063,7 +1324,7 @@ class IpcParser(EcadParser):
                     layer)
                 return None
             pad_dict['polygons'] = self._polygon_to_pad_local_points(
-                polygon, pos, angle)
+                polygon, pos, angle, ps_layer.offset)
             self._current_bbox_points.extend(
                 self._polyline_nm_points(polygon.outline))
             for hole in polygon.holes:
@@ -1262,19 +1523,12 @@ class IpcParser(EcadParser):
                 if center is None or radius <= 0:
                     self.logger.info('Degenerate arc track, skipping')
                     continue
-                start_angle = track.start_angle()
-                end_angle = track.end_angle()
-                if start_angle is None or end_angle is None:
-                    self.logger.info('Degenerate arc track, skipping')
-                    continue
-                a1 = math.degrees(start_angle)
-                a2 = math.degrees(end_angle)
-                if a2 < a1:
-                    a1, a2 = a2, a1
+                a1, a2 = self._arc_angles(track.start, track.mid,
+                                          track.end, center)
                 track_dict = {
                     'center': self.normalize(center),
-                    'startangle': round(a1, 2),
-                    'endangle': round(a2, 2),
+                    'startangle': a1,
+                    'endangle': a2,
                     'radius': radius * 1e-6,
                     'width': track.width * 1e-6,
                 }
@@ -1368,8 +1622,13 @@ class IpcParser(EcadParser):
         result = {BoardLayer.BL_F_Cu: [], BoardLayer.BL_B_Cu: []}
 
         for zone in zones:
-            # Skip if not filled or if it's a graphical/rule area zone
-            if not zone.filled or zone.type != ZoneType.ZT_COPPER:
+            # Skip if not filled or if it's a graphical/rule area zone.
+            # Legacy rendered any filled zone that wasn't a keepout/rule
+            # area, which includes teardrops -- ZT_COPPER alone dropped
+            # them (final-review #12).
+            if (not zone.filled or
+                    zone.type not in (ZoneType.ZT_COPPER,
+                                      ZoneType.ZT_TEARDROP)):
                 continue
 
             # Zone.filled_polygons is a dict[BoardLayer, list[PolygonWithHoles]]
