@@ -1,0 +1,28 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "org.openscopeproject.InteractiveHtmlBom",
+  "name": "Interactive BOM",
+  "description": "Generate an interactive HTML BOM with integrated schematic and PCB navigation.",
+  "runtime": {
+    "type": "python",
+    "min_version": "3.9"
+  },
+  "actions": [
+    {
+      "identifier": "generate",
+      "name": "Generate Interactive BOM",
+      "description": "Generate an interactive HTML bill of materials.",
+      "show-button": true,
+      "scopes": ["pcb"],
+      "entrypoint": "ibom_ipc.py",
+      "icons-light": [
+        "icons/ibom-light-24.png",
+        "icons/ibom-light-48.png"
+      ],
+      "icons-dark": [
+        "icons/ibom-dark-24.png",
+        "icons/ibom-dark-48.png"
+      ]
+    }
+  ]
+}

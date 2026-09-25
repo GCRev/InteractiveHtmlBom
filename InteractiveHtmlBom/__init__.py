@@ -46,16 +46,21 @@ def check_for_bom_button():
 # sys.argv[0] is '-m' while this package is imported by
 # "python -m InteractiveHtmlBom.generate_interactive_bom"
 if (not os.environ.get('INTERACTIVE_HTML_BOM_CLI_MODE', False) and
+    not os.environ.get('INTERACTIVE_HTML_BOM_IPC_MODE', False) and
     not os.path.basename(sys.argv[0]).startswith('generate_interactive_bom') and
     sys.argv[0] != '-m'):
-    from .ecad.kicad import InteractiveHtmlBomPlugin
+    try:
+        import pcbnew
+        from .ecad.kicad import InteractiveHtmlBomPlugin
 
-    plugin = InteractiveHtmlBomPlugin()
-    plugin.register()
+        plugin = InteractiveHtmlBomPlugin()
+        plugin.register()
 
-    # Add a button the hacky way if plugin button is not supported
-    # in pcbnew, unless this is linux.
-    if not plugin.pcbnew_icon_support and not sys.platform.startswith('linux'):
-        t = threading.Thread(target=check_for_bom_button)
-        t.daemon = True
-        t.start()
+        # Add a button the hacky way if plugin button is not supported
+        # in pcbnew, unless this is linux.
+        if not plugin.pcbnew_icon_support and not sys.platform.startswith('linux'):
+            t = threading.Thread(target=check_for_bom_button)
+            t.daemon = True
+            t.start()
+    except ImportError:
+        pass

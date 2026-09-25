@@ -1,5 +1,4 @@
 import os
-import pcbnew
 
 from .xmlparser import XmlParser
 from .netlistparser import NetlistParser
@@ -9,9 +8,12 @@ PARSERS = {
     '.net': NetlistParser,
 }
 
-
-if hasattr(pcbnew, 'FOOTPRINT'):
-    PARSERS['.kicad_pcb'] = None
+try:
+    import pcbnew
+    if hasattr(pcbnew, 'FOOTPRINT'):
+        PARSERS['.kicad_pcb'] = None
+except ImportError:
+    pass
 
 
 def parse_schematic_data(file_name):
