@@ -1,6 +1,6 @@
 {
   "$schema": "https://go.kicad.org/api/schemas/v1",
-  "identifier": "org.openscopeproject.InteractiveHtmlBom",
+  "identifier": "io.github.interactivehtmlbom-ipc",
   "name": "Interactive BOM",
   "description": "Generate an interactive HTML BOM with integrated schematic and PCB navigation.",
   "runtime": {

@@ -1,9 +1,9 @@
 {
   "$schema": "https://go.kicad.org/pcm/schemas/v2",
-  "name": "Interactive BOM",
+  "name": "Interactive HTML BOM (IPC)",
   "description": "Generate an interactive HTML BOM with integrated schematic and PCB navigation.",
   "description_full": "This plugin generates a convenient Bill of Materials (BOM) listing with the ability to visually correlate and easily search for components and their placements on the PCB. It is particularly useful when hand-soldering a prototype, as it allows users to quickly find locations of components groups on the board. It is also possible to reverse lookup the component group by clicking on a footprint on the board drawing. The plugin utilizes the KiCad IPC API to read PCB data and render silkscreen, fab layer, footprint pads, text, and drawings. BOM table fields and grouping is fully configurable, additional columns, such as a manufacturer ID, can be added in Schematic editor and imported either through the netlist file or from board file itself.",
-  "identifier": "org.openscopeproject.InteractiveHtmlBom",
+  "identifier": "io.github.interactivehtmlbom-ipc",
   "type": "plugin",
   "author": {
     "name": "qu1ck",

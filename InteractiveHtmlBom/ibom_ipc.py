@@ -61,7 +61,7 @@ def main():
     try:
         # Import after wx.App is set up. Relative imports: PCM extracts
         # plugins/* to 3rdparty/plugins/<identifier with '.' -> '_'>/, which
-        # for this plugin is org_openscopeproject_InteractiveHtmlBom, not
+        # for this plugin is io_github_interactivehtmlbom_ipc, not
         # InteractiveHtmlBom -- there is no top-level InteractiveHtmlBom
         # module to import absolutely. Relative imports work because
         # __package__/__import__(__package__) above already imported this
