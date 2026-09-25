@@ -21,6 +21,7 @@ import os
 from datetime import datetime
 
 from kipy.board_types import (
+    Barcode,
     BoardArc,
     BoardBezier,
     BoardCircle,
@@ -28,12 +29,23 @@ from kipy.board_types import (
     BoardPolygon,
     BoardRectangle,
     BoardSegment,
+    BoardText,
+    BoardTextBox,
+    Dimension,
     Field,
 )
+from kipy.common_types import (
+    CompoundShape,
+    Polygon as TextPolygonShape,
+    Segment,
+    TextBox,
+)
+from kipy.proto.common.commands import base_commands_pb2
 
 from .common import BoundingBox, Component, EcadParser, ExtraFieldData
 from .kicad_extra import find_latest_schematic_data, parse_schematic_data
 from .kicad_ipc_wire import get_footprint_variants
+from .svgpath import create_path
 from ..core.fontparser import FontParser
 
 
@@ -48,6 +60,10 @@ class IpcParser(EcadParser):
         self.footprints = list(board.get_footprints())
         self.font_parser = FontParser()
         self._variant_cache = {}
+        # Populated once per parse by get_all_drawings() -> _prefetch_text_shapes(),
+        # keyed by id(item) for the exact BoardText/BoardTextBox/Field/Dimension
+        # wrapper instances stored in the drawings list it returns (T3).
+        self._text_shape_cache = {}
 
     # -- variant helpers ---------------------------------------------------
 
@@ -380,35 +396,295 @@ class IpcParser(EcadParser):
             return edges, None
         return edges, bbox.to_dict()
 
-    # -- TODO(T3): text/drawing parsing ---------------------------------
+    # -- text/drawing parsing (T3) ---------------------------------------
+
+    def _get_text_as_shapes(self, texts):
+        # type: (list) -> list
+        """Batched equivalent of KiCad.get_text_as_shapes() (kipy/kicad.py),
+        reimplemented directly against Board.client since IpcParser only
+        holds a Board (not a KiCad connection object). This is safe: the
+        underlying RPC (GetTextAsShapes) is a stateless utility command that
+        operates on generic Text/TextBox value objects and needs no document
+        context -- KiCad.get_text_as_shapes does exactly the same
+        `self._client.send(cmd, ...)` call kipy/kicad.py:241-259, just from
+        an object this parser doesn't keep a reference to."""
+        if not texts:
+            return []
+        cmd = base_commands_pb2.GetTextAsShapes()
+        for t in texts:
+            inner = base_commands_pb2.TextOrTextBox()
+            if isinstance(t, TextBox):
+                inner.textbox.CopyFrom(t.proto)
+            else:
+                inner.text.CopyFrom(t.proto)
+            cmd.text.append(inner)
+        reply = self.board.client.send(cmd, base_commands_pb2.GetTextAsShapesResponse)
+        return [CompoundShape(entry.shapes) for entry in reply.text_with_shapes]
+
+    @staticmethod
+    def _text_value_and_thickness(item):
+        # type: (...) -> tuple
+        """Returns (Text-or-TextBox value object, stroke width in nm) for a
+        drawing item that has shape-renderable text, or (None, 0) for one
+        that doesn't."""
+        if isinstance(item, Field):
+            board_text = item.text
+            return board_text.as_text(), board_text.attributes.stroke_width
+        if isinstance(item, BoardText):
+            return item.as_text(), item.attributes.stroke_width
+        if isinstance(item, BoardTextBox):
+            return item.as_textbox(), item.attributes.stroke_width
+        if isinstance(item, Dimension):
+            return item.text, item.text.attributes.stroke_width
+        return None, 0
+
+    def _compound_shape_to_drawing(self, compound, thickness):
+        # type: (CompoundShape, float) -> dict
+        """Converts a CompoundShape (kipy.common_types, as returned by
+        KiCad.get_text_as_shapes()) into the drawing dict format described
+        in DATAFORMAT.md, mirroring the GetEffectiveTextShape branch of
+        PcbnewParser.parse_text (kicad.py:309-332). Outline/TrueType-style
+        fonts return filled Polygon subshapes (possibly with holes); stroke
+        fonts return Segment subshapes -- never both for the same text, and
+        legacy prefers the segment/svgpath form whenever any segments are
+        present, so this does the same."""
+        segments = []
+        polygons = []
+        for shape in compound.shapes:
+            if isinstance(shape, Segment):
+                segments.append(
+                    [self.normalize(shape.start), self.normalize(shape.end)])
+            elif isinstance(shape, TextPolygonShape):
+                for poly in shape.polygons:
+                    polygons.append(self._polyline_to_points(poly.outline))
+                    for hole in poly.holes:
+                        polygons.append(self._polyline_to_points(hole))
+            else:
+                self.logger.info('Unsupported subshape in text: %s',
+                                 type(shape).__name__)
+        if segments:
+            return {
+                'thickness': thickness,
+                'svgpath': create_path(segments)
+            }
+        return {'polygons': polygons}
+
+    def _prefetch_text_shapes(self, drawings):
+        # type: (list) -> None
+        """Populates self._text_shape_cache (keyed by id(item), for the
+        exact wrapper instances in `drawings`) with one batched
+        GetTextAsShapes call covering every text-renderable item (board
+        text/textboxes, visible footprint fields, dimension text) --
+        instead of one RPC per item. Barcodes are not text objects and are
+        never included here (see parse_barcode)."""
+        keys = []
+        values = []
+        thickness_by_key = {}
+        for _, item in drawings:
+            if isinstance(item, Field) and not item.visible:
+                continue
+            value, stroke_width = self._text_value_and_thickness(item)
+            if value is None:
+                continue
+            text_value = value.value
+            if not text_value:
+                continue
+            key = id(item)
+            keys.append(key)
+            values.append(value)
+            thickness_by_key[key] = stroke_width * 1e-6
+
+        if not values:
+            return
+
+        try:
+            shapes = self._get_text_as_shapes(values)
+        except Exception as e:
+            self.logger.warn('Failed to fetch text shapes from KiCad: %s', e)
+            return
+
+        if len(shapes) != len(keys):
+            self.logger.warn(
+                'get_text_as_shapes returned %d results for %d requested '
+                'text items, results may be misaligned',
+                len(shapes), len(keys))
+
+        for key, compound in zip(keys, shapes):
+            self._text_shape_cache[key] = self._compound_shape_to_drawing(
+                compound, thickness_by_key[key])
 
     def parse_text(self, text):
-        # TODO(T3): decompose text (stroke/outline font, knockout, etc.)
-        # into the drawing dict format described in DATAFORMAT.md, mirroring
-        # PcbnewParser.parse_text (ecad/kicad.py). Needs
-        # KiCad.get_text_as_shapes()/get_text_extents() since kipy has no
-        # SWIG-style TransformToSegmentList()/GetEffectiveTextShape().
+        # type: (...) -> dict | None
+        """Mirrors PcbnewParser.parse_text (ecad/kicad.py), but always takes
+        the GetEffectiveTextShape-equivalent branch (kicad.py:309-332) since
+        kipy always has get_text_as_shapes -- there is no SWIG-era fallback
+        to a client-rendered newstroke-font text dict, so font_data stays
+        unused for board/footprint text here just as it does for modern
+        (post-KiCad-6) legacy runs."""
+        if isinstance(text, Field):
+            if not text.visible:
+                return None
+            value = text.text.value
+            knockout = False
+        elif isinstance(text, BoardText):
+            value = text.value
+            knockout = bool(text.proto.knockout)
+        elif isinstance(text, BoardTextBox):
+            value = text.value
+            knockout = bool(text.proto.knockout)
+        else:
+            self.logger.info('Unsupported text item %s, skipping',
+                             type(text).__name__)
+            return None
+
+        if not value:
+            return None
+
+        if knockout:
+            # kipy has no equivalent of pcbnew's IsKnockout()/
+            # GetEffectiveShape() combination (kicad.py:282-292) which
+            # returns the full inverted background polygon for knockout
+            # text; get_text_as_shapes only ever sees the plain
+            # kipy.common_types.Text value (no knockout flag on that type),
+            # so it can only reproduce the glyph shapes, not the knocked-out
+            # background box.
+            self.logger.info(
+                'Knockout text %r rendered as plain glyph shapes: no '
+                'GetEffectiveShape equivalent for knockout text in '
+                'kicad-python 0.8.0', value)
+
+        cached = self._text_shape_cache.get(id(text))
+        if cached is None:
+            self.logger.info(
+                'No text-as-shapes result for %r, skipping', value)
+            return None
+        return cached
+
+    def parse_dimension(self, d):
+        # type: (Dimension) -> dict | None
+        """Mirrors PcbnewParser.parse_dimension (kicad.py:371-393), but only
+        renders the dimension's text -- kipy's Dimension has no equivalent
+        of pcbnew's GetShapes() (extension lines/arrows/witness lines), and
+        the proto source's own comment on Dimension (board_types.proto:1167)
+        only promises GetTextAsShapes covers the *text's* visual appearance,
+        not the full dimension geometry."""
+        self.logger.info(
+            'Dimension extension lines/arrows are not available via the '
+            'IPC API in kicad-python 0.8.0 (no GetShapes() equivalent for '
+            'Dimension items); only the dimension text is rendered.')
+        cached = self._text_shape_cache.get(id(d))
+        if cached is None:
+            self.logger.info('No text-as-shapes result for dimension, '
+                             'skipping')
+            return None
+        return cached
+
+    def parse_barcode(self, d):
+        # type: (Barcode) -> dict | None
+        """Mirrors PcbnewParser.parse_barcode (kicad.py:395-408), but always
+        skips: kipy's Barcode (unlike pcbnew's BARCODE/PCB_BARCODE) exposes
+        no GetPolyShape()/polygon-outline equivalent, and it isn't a
+        Text/TextBox so it can't go through get_text_as_shapes either."""
+        self.logger.warn(
+            'Barcode item with text %r skipped: no polygon or shape '
+            'accessor for Barcode in kicad-python 0.8.0', d.text)
         return None
 
     def parse_drawing(self, d):
-        # TODO(T3): dispatch a board/footprint shape, text, dimension, or
-        # barcode item to parse_shape/parse_text/parse_dimension/
-        # parse_barcode and return the list of resulting drawing dicts,
-        # mirroring PcbnewParser.parse_drawing (ecad/kicad.py).
-        return []
+        # type: (...) -> list
+        """Mirrors PcbnewParser.parse_drawing (kicad.py:410-432)."""
+        result = []
+        if isinstance(d, (BoardSegment, BoardArc, BoardCircle,
+                          BoardRectangle, BoardPolygon, BoardBezier)):
+            s = self.parse_shape(d)
+        elif isinstance(d, (BoardText, BoardTextBox, Field)):
+            s = self.parse_text(d)
+        elif isinstance(d, Dimension):
+            s = self.parse_dimension(d)
+        elif isinstance(d, Barcode):
+            s = self.parse_barcode(d)
+        else:
+            self.logger.info('Unsupported drawing type %s, skipping',
+                             type(d).__name__)
+            s = None
+        if s:
+            result.append(s)
+        return result
 
     def parse_drawings_on_layers(self, drawings, f_layer, b_layer):
-        # TODO(T3): split `drawings` (as produced by get_all_drawings) into
-        # F/B lists of parsed drawing dicts for the given layer pair,
-        # mirroring PcbnewParser.parse_drawings_on_layers (ecad/kicad.py).
-        return {'F': [], 'B': []}
+        # type: (list, ...) -> dict
+        """Mirrors PcbnewParser.parse_drawings_on_layers (kicad.py:453-471)."""
+        front = []
+        back = []
+
+        for kind, item in drawings:
+            layer = item.layer
+            if layer not in (f_layer, b_layer):
+                continue
+            for drawing in self.parse_drawing(item):
+                if kind in ('ref', 'val'):
+                    drawing[kind] = 1
+                if layer == f_layer:
+                    front.append(drawing)
+                else:
+                    back.append(drawing)
+
+        return {
+            'F': front,
+            'B': back
+        }
 
     def get_all_drawings(self):
-        # TODO(T3): collect (kind, item) tuples for all board + footprint
-        # drawings/text/fields (silkscreen + fabrication layers), mirroring
-        # PcbnewParser.get_all_drawings (ecad/kicad.py). `kind` is used by
-        # parse_drawings_on_layers to flag reference/value text.
-        return []
+        # type: () -> list
+        """Mirrors PcbnewParser.get_all_drawings (kicad.py:473-487).
+
+        Board-level get_shapes()/get_text() also return footprint-owned
+        shapes/text flattened in with everything else (their `.parent` is
+        the footprint's KIID) -- see the cheat-sheet's "two views of the
+        same state, not additive" gotcha. To avoid double-drawing those,
+        items whose `.parent` is one of self.footprints' ids are excluded
+        from the board-level pass and picked up instead via
+        `footprint.definition.shapes`/`.texts` below (items parented to a
+        Group rather than a footprint are correctly kept in the board-level
+        pass, since their `.parent` is the group's id, not a footprint id).
+        Dimensions and barcodes are never footprint children, so no such
+        filtering applies to them.
+        """
+        footprint_ids = set(f.id.value for f in self.footprints)
+
+        def owned_by_footprint(item):
+            parent = item.parent
+            return parent is not None and parent.value in footprint_ids
+
+        drawings = []
+
+        for shape in self.board.get_shapes():
+            if not owned_by_footprint(shape):
+                drawings.append((type(shape).__name__, shape))
+
+        for text in self.board.get_text():
+            if not owned_by_footprint(text):
+                drawings.append((type(text).__name__, text))
+
+        for dim in self.board.get_dimensions():
+            drawings.append(('Dimension', dim))
+
+        for barcode in self.board.get_barcodes():
+            drawings.append(('Barcode', barcode))
+
+        for f in self.footprints:
+            drawings.append(('ref', f.reference_field))
+            drawings.append(('val', f.value_field))
+            drawings.append(('Field', f.datasheet_field))
+            drawings.append(('Field', f.description_field))
+            for shape in f.definition.shapes:
+                drawings.append((type(shape).__name__, shape))
+            for item in f.definition.texts:
+                drawings.append((type(item).__name__, item))
+
+        self._prefetch_text_shapes(drawings)
+
+        return drawings
 
     # -- TODO(T4): footprint/pad parsing ---------------------------------
 
