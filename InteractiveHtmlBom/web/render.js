@@ -465,6 +465,11 @@ function drawTracks(canvas, layer, defaultColor, highlight) {
   // First draw tracks and tented vias
   for (var track of pcbdata.tracks[layer]) {
     if (highlight && highlightedNet != track.net) continue;
+    if ('polygons' in track) {
+      ctx.fillStyle = highlight ? defaultColor : settings.netColors[track.net] || defaultColor;
+      ctx.fill(getPolygonsPath(track), "evenodd");
+      continue;
+    }
     if (!hasHole(track)) {
       ctx.strokeStyle = highlight ? defaultColor : settings.netColors[track.net] || defaultColor;
       ctx.lineWidth = track.width;
@@ -806,7 +811,11 @@ function netHitScan(layer, x, y) {
   // Check track segments
   if (settings.renderTracks && pcbdata.tracks) {
     for (var track of pcbdata.tracks[layer]) {
-      if ('radius' in track) {
+      if ('polygons' in track) {
+        if (emptyContext2d.isPointInPath(getPolygonsPath(track), x, y, "evenodd")) {
+          return track.net;
+        }
+      } else if ('radius' in track) {
         if (pointWithinDistanceToArc(x, y, ...track.center, track.radius, track.startangle, track.endangle, track.width / 2)) {
           return track.net;
         }

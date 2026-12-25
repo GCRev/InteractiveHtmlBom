@@ -59,7 +59,8 @@ from kipy.proto.common.commands import base_commands_pb2
 from .common import BoundingBox, Component, EcadParser, ExtraFieldData
 from .kicad_extra import find_latest_schematic_data, parse_schematic_data
 from .kicad_ipc_wire import (get_bezier_tracks, get_footprint_variants,
-                             get_item_centerlines)
+                             get_item_centerlines, get_item_outlines,
+                             get_spline_tracks)
 from .svgpath import create_path
 from ..core.fontparser import FontParser
 
@@ -1500,7 +1501,7 @@ class IpcParser(EcadParser):
 
     # -- TODO(T5): track/via/zone parsing ---------------------------------
 
-    def parse_tracks(self, tracks, vias, beziers=None):
+    def parse_tracks(self, tracks, vias, beziers=None, splines=None):
         # type: (list, list, list) -> dict
         """Mirrors PcbnewParser.parse_tracks (ecad/kicad.py:711-753).
 
@@ -1546,14 +1547,35 @@ class IpcParser(EcadParser):
 
             result[layer].append(track_dict)
 
-        # Bezier tracks: KiCad flattens them, emitted as straight segments
-        beziers = [b for b in (beziers or []) if b['layer'] in result]
+        # Bezier and spline tracks: KiCad flattens them, emitted as straight
+        # segments. Spline tracks of varying width are drawn as filled
+        # polygons from the item outline instead.
+        curves = [b for b in (beziers or []) + (splines or [])
+                  if b['layer'] in result]
         centerlines = get_item_centerlines(
-            self.board, [b['id'] for b in beziers])
-        for bezier in beziers:
-            if bezier['id'] not in centerlines:
+            self.board, [b['id'] for b in curves])
+        tapered = [b for b in curves
+                   if len(centerlines.get(b['id'], (0, [], []))[2]) > 0]
+        outlines = get_item_outlines(
+            self.board, [b['id'] for b in tapered])
+        for curve in curves:
+            if curve['id'] not in centerlines:
                 continue
-            width, lines = centerlines[bezier['id']]
+            width, lines, widths = centerlines[curve['id']]
+            if widths:
+                polygons = outlines.get(curve['id'], {}).get(curve['layer'])
+                if polygons:
+                    for rings in polygons:
+                        track_dict = {
+                            'polygons': [[[x * 1e-6, y * 1e-6]
+                                          for x, y in ring]
+                                         for ring in rings],
+                            'width': 0,
+                        }
+                        if self.config.include_nets:
+                            track_dict['net'] = curve['net']
+                        result[curve['layer']].append(track_dict)
+                    continue
             for points in lines:
                 for start, end in zip(points, points[1:]):
                     track_dict = {
@@ -1562,8 +1584,8 @@ class IpcParser(EcadParser):
                         'width': width * 1e-6,
                     }
                     if self.config.include_nets:
-                        track_dict['net'] = bezier['net']
-                    result[bezier['layer']].append(track_dict)
+                        track_dict['net'] = curve['net']
+                    result[curve['layer']].append(track_dict)
 
         # Process vias
         for via in vias:
@@ -1769,7 +1791,9 @@ class IpcParser(EcadParser):
             tracks = list(self.board.get_tracks())
             vias = list(self.board.get_vias())
             beziers = get_bezier_tracks(self.board)
-            pcbdata['tracks'] = self.parse_tracks(tracks, vias, beziers)
+            splines = get_spline_tracks(self.board)
+            pcbdata['tracks'] = self.parse_tracks(tracks, vias, beziers,
+                                                  splines)
             zones = list(self.board.get_zones())
             pcbdata['zones'] = self.parse_zones(zones)
 

@@ -75,6 +75,9 @@ pcbdata = {
         "radius": radius,
         "startangle": angle1,
         "endangle": angle2,
+        // In case of a filled outline (variable width track), each polygon is an
+        // array of points, filled with the even-odd rule
+        "polygons": [[[x, y], ...], ...],
         // Common fields
         "width": w,
         // Optional net name
